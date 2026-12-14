@@ -50,6 +50,11 @@ class TrackingGains:
     approach_speed: float = 0.5  # rad/s: how fast the arm is brought to the recording's start
     approach_min_s: float = 1.5
     ramp_s: float = 0.5  # the springs come on over this long
+    # Play the recording as a policy's targets reach the GELLO in mini_manipulation_env: a
+    # waypoint every 1 / waypoint_hz (a 20 Hz policy), a straight line between them, and a new
+    # setpoint only every 1 / setpoint_hz (its arm service, 125 Hz). 0: the recording as it is.
+    waypoint_hz: float = 0.0
+    setpoint_hz: float = 125.0
 
 
 JOINT_INERTIA = np.array([1.0, 1.7, 0.9, 1.6, 0.25, 0.35, 0.1]) * 1e-3  # kg m^2, J1 to J7
@@ -128,6 +133,7 @@ class Player:
         self.done, self.fault = True, ""
         self.time = 0.0  # seconds into the recording (0 during the approach)
         self.approaching = False
+        self.paused = False  # the recording waits where it is (a takeover)
         self.error = np.zeros(len(gains.kp))  # recorded angle - angle, this tick
 
     def start(self, t: float, q_now, trajectory: Trajectory) -> str:
@@ -141,18 +147,23 @@ class Player:
         self.trajectory, self._t0, self._from = trajectory, t, np.array(q_now, dtype=float)
         self._approach_s = max(g.approach_min_s, float(np.abs(away).max()) / g.approach_speed)
         self.done, self.fault, self.time, self.approaching = False, "", 0.0, True
+        self.paused = False
         self._speed_limit = (g.speed_factor * np.maximum(np.abs(trajectory.qd).max(axis=0), g.approach_speed)
                              + g.speed_margin)
         self._q_prev, self._t_prev, self._speed = np.array(q_now, dtype=float), t, np.zeros(len(away))
         self._sum_sq, self._worst, self._count = np.zeros(len(away)), np.zeros(len(away)), 0
         return ""
 
-    def step(self, t: float, state) -> tuple[np.ndarray, np.ndarray]:
+    def step(self, t: float, state, measure: bool = True, guard: bool = True) -> tuple[np.ndarray, np.ndarray]:
         """Torques (N m) for this tick and the angles they pull towards. Sets ``done`` when
-        the recording has been played, and ``fault`` if a joint is too far from it."""
+        the recording has been played, and ``fault`` if a joint is too far from it.
+        ``measure``: count this tick in the tracking errors. ``guard``: set ``fault`` (off for
+        a controller that lets the operator pull the arm off the recording)."""
         g, traj = self.gains, self.trajectory
         step = t - self._t_prev
         if step > 0.0:  # this joint speed: change in angle, through a first-order low-pass
+            if self.paused:
+                self._t0 += step
             raw = (state.q - self._q_prev) / step
             blend = step / (step + 1.0 / (2.0 * np.pi * g.speed_cutoff_hz))
             self._speed = self._speed + blend * (raw - self._speed)
@@ -165,16 +176,16 @@ class Player:
                 self.done = True
         q_ref, qd_ref = self.reference(t)
         self.error = q_ref - state.q
-        if not self.approaching:
+        if not self.approaching and measure:
             self._sum_sq += self.error**2
             self._worst = np.maximum(self._worst, np.abs(self.error))
             self._count += 1
         j = int(np.argmax(np.abs(self.error)))
-        if abs(self.error[j]) > g.max_error:
+        if guard and abs(self.error[j]) > g.max_error:
             self.fault = (f"J{j + 1} was {np.degrees(abs(self.error[j])):.0f}° from the recording "
                           f"(limit {np.degrees(g.max_error):.0f}°)")
         fast = np.abs(self._speed) > self._speed_limit
-        if fast.any():
+        if guard and fast.any():
             j = int(np.argmax(np.abs(self._speed) / self._speed_limit))
             self.fault = (f"J{j + 1} moved at {abs(self._speed[j]):.1f} rad/s, more than the "
                           f"recording allows ({self._speed_limit[j]:.1f})")
@@ -191,7 +202,19 @@ class Player:
             x = max(0.0, dt / self._approach_s)
             return (self._from + (traj.q[0] - self._from) * x * x * (3.0 - 2.0 * x),
                     (traj.q[0] - self._from) * 6.0 * x * (1.0 - x) / self._approach_s)
-        return traj.sample(dt - self._approach_s)
+        return self._recorded(dt - self._approach_s)
+
+    def _recorded(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        """The recording at ``t``, or its waypoints joined by straight lines (``waypoint_hz``)."""
+        g, traj = self.gains, self.trajectory
+        if g.waypoint_hz <= 0.0:
+            return traj.sample(t)
+        if g.setpoint_hz > 0.0:
+            t = np.floor(t * g.setpoint_hz + 1e-9) / g.setpoint_hz
+        period = 1.0 / g.waypoint_hz
+        t0 = np.floor(t / period + 1e-9) * period
+        q0, q1 = traj.sample(t0)[0], traj.sample(t0 + period)[0]
+        return q0 + (t - t0) / period * (q1 - q0), (q1 - q0) / period
 
     def errors(self) -> tuple[np.ndarray, np.ndarray]:
         """Typical (root mean square) and largest error per joint over the recording so far,

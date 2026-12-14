@@ -15,6 +15,8 @@ dependencies:
       - yourdfpy==0.0.60
       - trimesh==5.2.1
       - numpy
+      # gravity_comp's settings file.
+      - pyyaml
       # The real arm: our Dynamixel library (it brings in dynamixel-sdk).
       - dynamixel-u2d2 @ git+https://github.com/joaquin-ps/dynamixel_u2d2.git@ca206381c7607a815c9d2a615e336fa5064a3f53
       # Gravity compensation: rigid-body dynamics of the leader's URDF (pinocchio).

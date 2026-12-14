@@ -64,11 +64,7 @@ NOTES = """**Ditto GELLO: 1:2 leader arm for the xArm7**
 Light grey: printed links. Dark grey: base (from FACTR). Black: servos.
 
 **Zero** puts every joint at 0, the xArm7's zero. Each servo is meant
-to read zero there too. Red pins: a horn's top, right, bottom and left
-screw holes with its servo at zero; the white one is the top hole.
-Yellow pins: the holes of the part bolted to that horn; the blue one
-is where the part's top-hole mark is. At Zero each yellow pin sits
-inside a red one and each blue pin inside a white one.
+to read zero there too.
 
 The xArm7 is at the same joint angles. Joint frames are drawn on both
 (red x, green y, blue z).
@@ -143,7 +139,7 @@ class Viewer:
 
         # The leader.
         self._leader = {"urdf": None, "links": {}, "prints": [], "hardware": [], "frames": [],
-                        "root": None, "marks": [], "pins": [], "tint": []}
+                        "root": None, "marks": [], "tint": []}
         self._meshes: dict = {}
         self._desired = {"urdf": None, "links": {}, "root": None}  # the faded blue copy
         self._horn_zero = json.loads(HORN_ZERO.read_text()) if HORN_ZERO.exists() else {}
@@ -177,7 +173,6 @@ class Viewer:
             self._cb_frames = gui.add_checkbox("joint frames", True)
             self._cb_prints = gui.add_checkbox("printed parts", True)
             self._cb_hw = gui.add_checkbox("servos, bearing, electronics", True)
-            self._cb_pins = gui.add_checkbox("horn-hole pins (zero check)", True)
 
         self._hand_md = hands_folder = None
         if hands:
@@ -195,7 +190,7 @@ class Viewer:
             s.on_update(self._on_slider)
         for name, b in self._pose_btns.items():
             b.on_click(lambda _, q=POSES[name]: self.set_pose_deg(q))
-        for h in (self._xarm_dd, self._cb_frames, self._cb_prints, self._cb_hw, self._cb_pins):
+        for h in (self._xarm_dd, self._cb_frames, self._cb_prints, self._cb_hw):
             h.on_update(self._show)
         self._zero_btn.on_click(lambda _: self.set_pose_deg([0.0] * len(self._sliders)))
 
@@ -321,8 +316,7 @@ class Viewer:
         colors["print_new"] = PRINT_COLOR
         st.update(urdf=u, links={}, prints=[], hardware=[], frames=[],
                   root=server.scene.add_frame("/leader", show_axes=False),
-                  marks=self._horn_zero.get("2xm", []),
-                  pins=[], tint=[])
+                  marks=self._horn_zero.get("2xm", []), tint=[])
         moved_by = {}  # link: index of the nearest joint above it that moves it (None: the base)
         for link in u.robot.links:
             joint = next((jt for jt in u.robot.joints if jt.child == link.name), None)
@@ -359,23 +353,6 @@ class Viewer:
                 position=(0.0, 0.0, 0.015 + 0.015 * (i % 2))))
         st["frames"].append(server.scene.add_label(
             "/leader/name", "Ditto GELLO leader (1:2)", position=(0.0, 0.0, -0.03)))
-        for m in st["marks"]:  # pins along the joint axis, out of the horn face through the part
-            for key, link, axis, length, color, width in (
-                ("motor_zero", m["parent"], m["axis_parent"], 0.012, (230, 40, 40), 9.0),
-                ("link_holes", m["child"], m["axis_child"], 0.020, (255, 220, 0), 3.5),
-            ):
-                p0 = np.array(m[key], dtype=np.float32)
-                seg = np.stack([p0, p0 + length * np.array(axis, dtype=np.float32)], axis=1)
-                st["pins"].append(server.scene.add_line_segments(
-                    f"/leader/{link}/J{m['joint']}_{key}", seg, color, line_width=width))
-            for key, p0, link, axis, length, color, width in (  # the horn's top hole, the part's mark
-                ("motor_top", m["motor_zero"][0], m["parent"], m["axis_parent"], 0.016, (255, 255, 255), 11.0),
-                ("link_top", m["link_top"], m["child"], m["axis_child"], 0.026, (40, 110, 255), 4.5),
-            ):
-                p0 = np.array(p0, dtype=np.float32)
-                seg = np.stack([p0, p0 + length * np.array(axis, dtype=np.float32)])[None]
-                st["pins"].append(server.scene.add_line_segments(
-                    f"/leader/{link}/J{m['joint']}_{key}", seg, color, line_width=width))
 
     def _load_hands(self) -> dict:
         """The two DITTO hand models, the leader's place on the gello's link7, and its mount."""
@@ -454,7 +431,7 @@ class Viewer:
         for fr in self._xarm_frames:
             fr.visible = beside and self._cb_frames.value
         for key, cb in (("frames", self._cb_frames), ("prints", self._cb_prints),
-                        ("hardware", self._cb_hw), ("pins", self._cb_pins)):
+                        ("hardware", self._cb_hw)):
             for h in self._leader[key]:
                 h.visible = cb.value
 

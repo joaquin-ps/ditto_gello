@@ -28,6 +28,11 @@ BAUDRATE = 4_000_000
 
 ADDR_TEMPERATURE_LIMIT, ADDR_PRESENT_TEMPERATURE = 31, 146  # one byte each, degrees C
 
+# After its operating mode is written a servo can stay silent for a while: on the first arm an
+# XC330 of the wrist (ID 5, then ID 6) did for 30 to 40 ms in 2 of 6 switches to current-based
+# position control (2026-12-11), and a read in that time fails. The first read after a mode
+# change is repeated for this long before it counts as failed.
+MODE_SETTLE_S = 0.25
 # Position gains the servos power up with (read from the first arm), in register units.
 POSITION_P_GAIN = {"XM430-W210": 800, "XC330-T288": 1200}
 
@@ -218,6 +223,22 @@ class LeaderChain:
             raw=raw,
         )
 
+    def _read_after_mode_change(self) -> State:
+        """The first read after the servos' operating mode was written (see MODE_SETTLE_S)."""
+        t0, tries = time.monotonic(), 0
+        while True:
+            try:
+                self._u2d2.sync_read_state()
+                break
+            except RuntimeError:
+                tries += 1
+                if time.monotonic() - t0 > MODE_SETTLE_S:
+                    raise
+        if tries:
+            print(f"[chain {time.strftime('%H:%M:%S')}] a servo was silent for "
+                  f"{1000 * (time.monotonic() - t0):.0f} ms after the mode change", flush=True)
+        return self.read()
+
     def outside_limits(self, q) -> np.ndarray:
         return (q < self.lower) | (q > self.upper)
 
@@ -246,7 +267,7 @@ class LeaderChain:
             self._u2d2.disable_torque(i)
             self._u2d2.set_motor_mode(i, "current")
         self._turns = None  # a mode change may reset a servo's turn count
-        self.read()
+        self._read_after_mode_change()
         self._u2d2.sync_write_currents([0] * NUM_JOINTS)
         for i in self.ids:
             self._u2d2.enable_torque(i)
@@ -258,7 +279,8 @@ class LeaderChain:
         capped at ``limit_mA``. ``p_gain``, ``d_gain`` and ``i_gain`` (zero if not given) are
         the servos' Position P, D and I gains, in register units, one per joint; the motion
         profile is set to zero, so a servo goes straight for each position it is sent. Torque
-        is off for about 30 ms while the mode changes."""
+        is off for about 30 ms while the mode changes, and some 40 ms longer when a servo is
+        slow to answer after it (MODE_SETTLE_S)."""
         i_gain = np.zeros(NUM_JOINTS) if i_gain is None else i_gain
         mismatches = self.model_mismatches()
         if mismatches:
@@ -276,7 +298,7 @@ class LeaderChain:
             # that turn a full circle need.
             self._u2d2.set_motor_mode(i, "current_based_position")
         self._turns = None  # a mode change may reset a servo's turn count
-        here = self.read().q
+        here = self._read_after_mode_change().q
         self.position_mode = True
         self._u2d2.sync_write_currents(np.round(self.limit_units).astype(int).tolist())
         self.write_position(here)

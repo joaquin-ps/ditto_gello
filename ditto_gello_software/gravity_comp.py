@@ -6,15 +6,29 @@ xArm7 in the viewer.
 
 Then open http://localhost:8080. Run it from the repository's top folder.
 
+What it starts with (the gravity gains, the current caps, the follow spring's gains, the rest
+pose) is in ``gravity_comp.yaml`` beside this file; flags override it, ``--config`` names
+another file.
+
 It starts with torque off and the page shows only gravity compensation and the start check
 (below); the rest of the page appears once that is done. At the top of the page:
 
 1. hold the arm, then press **Gravity compensation ON**: the servos go to current control and the gravity
-   gain shown is applied at once (0.5 unless ``--gravity-gain`` says otherwise);
+   gain shown is applied at once (the settings' unless ``--gravity-gain`` says otherwise);
 2. raise **gravity gain** until the arm stays where you leave it. If a joint pushes the wrong
    way or the arm gets heavier, press **Gravity compensation OFF**;
-3. **Gravity compensation OFF**, Ctrl+C, a failed servo read or a joint moving faster than ``--max-speed``
+3. **Gravity compensation OFF**, a failed servo read or a joint moving faster than ``--max-speed``
    all switch torque off: the arm goes limp, so keep a hand near it.
+
+**Rest.** Ctrl+C and "Rest, then torque off" stop the way mini_manipulation_env's GELLO service
+does: the servos move the arm to the rest pose (``--rest-pose-deg``, raw_gello: the arm resting
+on itself; the default is that rig's ``rest_pose_deg``), then torque goes off. The move is
+minimum jerk, no joint faster than 0.5 rad/s, on position control capped at that rig's
+``follow_current_mA`` (or ``--servo-cap-mA``). Each joint goes to the rest angle within half a
+turn of where it reads. Torque goes off at once instead, where the arm is, when a joint is more
+than 120 degrees from rest, when a joint is held 10 degrees behind the move for 0.25 s (a hand,
+the table, the arm itself), on a fault, with ``--no-rest``, or at a second Ctrl+C. The move ends
+at rest (every joint within 2 degrees) or 1 s after its time, wherever the joints got to.
 
 The current that can be commanded is capped per servo model (``--limit-xm-mA``,
 ``--limit-xc-mA``).
@@ -28,7 +42,18 @@ Each recording is saved to ``logs/``; ``--trajectory`` loads one.
 
 "Play back with" chooses between those springs and the servos' own position control, so the
 two can be compared on the same recording: the page keeps the last tracking table of each, and
-every playback's settings and errors go to a ``_playbacks.jsonl`` file in ``logs/``.
+every playback's settings and errors go to a ``_playbacks.jsonl`` file in ``logs/``, and its
+part of the log to a ``_playback_<n>.npz`` file as it ends, so
+``python -m ditto_gello_software.playback_report`` compares the playbacks so far while this runs.
+
+The third choice, the **follow spring**, is how mini_manipulation_env makes the GELLO follow a
+policy without leaving current control (``follow_spring.py``; its rig's ``follow_mode:
+spring``): a capped spring to the recording, on top of gravity compensation. While it plays,
+"Take over: full" is the operator taking the arm (the spring fades out, the recording waits),
+"Take over: compliant" softens the spring for pushing against it while the recording goes on,
+and "Hand back" ends either. Nothing stops this playback for being far from the recording.
+Its gains are the rig's ``spring`` block: the page shows them as that block, to paste there.
+"20 Hz waypoints" plays the recording as a 20 Hz policy's targets reach the GELLO there.
 
 **Hold test** (under Tests). "Hold this pose" keeps the arm where it is with the servos' position control,
 for pushing on it: the page shows how far each joint is pushed off, the most so far and the
@@ -70,6 +95,8 @@ import numpy as np
 
 from ditto_gello_software import SHOULDER_FLIP, START_RAW_RAD, gello_from_raw, raw_from_gello
 from ditto_gello_software.chain import POSITION_P_GAIN, LeaderChain, SimChain, latency_timer_ms
+from ditto_gello_software import settings as settings_file
+from ditto_gello_software.follow_spring import COMPLIANT, FULL, Follower, Spring
 from ditto_gello_software.model import LeaderModel
 from ditto_gello_software.sag_test import LOG_DIR, SagTest, last_table, summary_table
 from ditto_gello_software.torque_law import Gains, TorqueLaw
@@ -88,14 +115,21 @@ MAX_MASS_G = 500.0  # largest test mass the page accepts on the flange
 LOG_COLUMNS = ("raw_gello", "qd", "tau", "tau_cmd", "current_mA", "joint_gain", "q_ref", "gello")
 GRAVITY, RECORD, REPLAY, HOLD = "gravity compensation", "recording", "playing back", "holding a pose"
 HOME = "going to the start pose"
-MODES = (GRAVITY, RECORD, REPLAY, HOLD, HOME)  # the log's "mode" column is the index into this
+REST = "going to rest"
+MODES = (GRAVITY, RECORD, REPLAY, HOLD, HOME, REST)  # the log's "mode" column is the index into this
 HOLD_RELEASE = np.radians(20.0)  # a joint pushed this far off the held pose ends the hold
 HOLD_SETTLE_TICKS = 300  # the arm is left this long to settle under its own weight first
 # Playback starts by fading gravity compensation out over this long while the springs come on.
 # Dropping it at once lets the arm fall until the springs have stretched enough to catch it.
 GRAVITY_FADE_S = 1.0
-# The two ways a recording can be played back.
+# The ways a recording can be played back.
 SPRINGS, SERVO = "springs (torque control)", "servo position control"
+FOLLOW = "follow spring (torque control, as mme)"
+CONTROLLERS = {"follow_spring": FOLLOW, "springs": SPRINGS, "servo": SERVO}  # the settings' names
+TAKEOVERS = ("", FULL, COMPLIANT)  # the log's "takeover" column is the index into this
+POLICY_HZ = 20.0  # "20 Hz waypoints": the recording as a policy's targets
+# The follow spring's gains, the current caps, the rest pose and what else the page starts with
+# are in gravity_comp.yaml (settings.py reads it), with what each was measured to do.
 # The start pose in raw_gello rad: the xArm7 starts there too (starting_joint_pos in
 # mini_manipulation_env's configs/rig/right_xarm_ditto.yaml).
 START_Q = START_RAW_RAD
@@ -108,6 +142,20 @@ ARROW_DEG = 36.0  # the start table shows one more arrow per this many degrees o
 # every joint is this close, at most HOME_GRACE_S after the move ends.
 HOME_MIN_S, HOME_SPEED, HOME_LAG = 1.5, 0.2, np.radians(5.0)
 HOME_DONE, HOME_GRACE_S = np.radians(2.0), 1.0
+# Once the move's time is up, a joint still short of the start pose is sent past it, further
+# the longer it stays short (this much of its distance per second, HOME_PUSH_MAX at most): the
+# servos have no integral gain, and a joint's friction can hold it 2 deg short (J3 on the first
+# arm, six times in a row, 2026-12-11).
+HOME_PUSH, HOME_PUSH_MAX = 3.0, np.radians(4.0)
+# The stop's move to rest, as mini_manipulation_env's GELLO service does it (mme/devices/gello/
+# service.py; the values are its rig's, configs/rig/right_xarm_ditto.yaml): the pose where the arm
+# rests on itself (raw_gello), no joint faster than REST_SPEED, on position control capped at
+# the settings' follow_current_mA (REST_CAP_MA, the rig's, when they have none). A joint farther
+# than REST_GATE from rest, or held STALL behind the move for STALL_S, switches torque off where
+# the arm is. The pose is the settings' rest_pose_deg.
+REST_SPEED, REST_GATE = 0.5, np.radians(120.0)
+REST_CAP_MA = (150.0, 300.0, 150.0, 250.0, 80.0, 100.0, 80.0)
+STALL, STALL_S = np.radians(10.0), 0.25
 # The most the page lets a current cap be set to, mA. Under each model's own Current Limit
 # register as read from the first arm (2690 mA on its J2, 910 mA on the XC330s).
 CAP_MAX_MA = {"XM430-W210": 2600.0, "XC330-T288": 900.0}
@@ -118,7 +166,11 @@ class GravityComp:
     in :meth:`run`'s thread; the page's buttons only leave requests for it."""
 
     def __init__(self, chain: LeaderChain, law: TorqueLaw, rate_hz: float, limit_mA,
-                 max_speed: float) -> None:
+                 max_speed: float, settings: settings_file.Settings | None = None) -> None:
+        """``settings``: what playback starts with (gravity_comp.yaml when not given). The
+        gravity gains, the mass and the limits come in through ``law``, ``set_mass``,
+        ``limit_mA`` and ``max_speed``."""
+        settings = settings or settings_file.load()
         self.chain, self.law = chain, law
         self.dt = 1.0 / rate_hz
         self.limit_mA = np.asarray(limit_mA, dtype=float)
@@ -138,19 +190,31 @@ class GravityComp:
         self.mass_g = self.mass_mm = 0.0
         self.sag = SagTest(law)
         self.mode = GRAVITY
-        self.tracking = TrackingGains()
+        self.tracking = TrackingGains(waypoint_hz=settings.waypoint_hz)
         self.player = Player(self.tracking)
+        # the follow spring's gains and settings: the page changes them
+        self.follow = settings.spring
+        self.follower = Follower(self.follow, settings.follow)
+        self.takeovers = 0  # in this playback
+        self.spring = Spring(self.follow)
+        self._spring_cmd: tuple = (None, 0.0)  # the setpoint and level the follower last gave
+        self._service_ticks = 0  # loop ticks into the playback: the follower steps on some
+        self._want_takeover: str | None = None
+        self._replay_row0 = 0  # the log's length when the playback began
+        self._t_last: float | None = None
         self.recorder = Recorder()
         self.trajectory: Trajectory | None = None
         self.recordings = 0  # how many recordings have been finished (the page saves each)
         self.trajectory_message = "Nothing recorded yet."
-        self.replay_controller = SPRINGS  # what the next playback uses
+        self.replay_controller = CONTROLLERS[settings.controller]  # what the next playback uses
         self.replay_reports: dict[str, str] = {}  # the last playback's table, per controller
         self.position_p = np.array([float(POSITION_P_GAIN[s.name]) for s in chain.servos])
         self.position_d = np.zeros(law.n)
         self.position_i = np.zeros(law.n)
         self.q_ref = np.full(law.n, np.nan)  # where playback wants the arm; NaN outside it
         self.lookahead_ms = 0.0  # position playback sends the pose this far ahead in the recording
+        # Servo playback's own current caps, mA per joint (--servo-cap-mA); None: limit_mA.
+        self.servo_cap_mA: np.ndarray | None = settings.servo_cap_mA
         self.playbacks: list[dict] = []  # settings and result of each playback, for the log
         self.hold_q = np.zeros(law.n)  # the held pose, and what pushing on it has shown
         self.hold_mA0 = np.zeros(law.n)
@@ -164,6 +228,14 @@ class GravityComp:
         self.started = False  # the arm went to the start pose: recording, playback and holds are allowed
         self._home_from = np.zeros(law.n)
         self._home_t0 = self._home_s = 0.0
+        self._home_push = np.zeros(law.n)
+        # the rest pose, raw_gello rad; None: torque off where it is
+        self.rest_q: np.ndarray | None = (None if settings.rest_pose_deg is None
+                                          else np.radians(settings.rest_pose_deg))
+        self._want_rest = self._quit = False
+        self._rest_from, self._rest_goal = np.zeros(law.n), np.zeros(law.n)
+        self._rest_t0 = self._rest_s = 0.0
+        self._behind_since: float | None = None  # a joint is held behind the move to rest, since
         self._want_mode: str | None = None
         self.log: list[np.ndarray] = []  # one row per 1 / LOG_HZ, see _log_row
         self._log_every = max(1, round(rate_hz / LOG_HZ))
@@ -180,6 +252,67 @@ class GravityComp:
         """From the page: RECORD or REPLAY to start one, GRAVITY to stop either."""
         self._want_mode = mode
 
+    def servo_cap(self) -> np.ndarray:
+        """The current caps servo playback runs on: its own where set, never above limit_mA."""
+        return self.limit_mA if self.servo_cap_mA is None else np.minimum(self.limit_mA, self.servo_cap_mA)
+
+    def rest_cap(self) -> np.ndarray:
+        """The current caps of the move to rest: servo playback's own where set, else
+        REST_CAP_MA, never above limit_mA."""
+        return np.minimum(self.limit_mA, REST_CAP_MA if self.servo_cap_mA is None else self.servo_cap_mA)
+
+    def request_rest(self, quit: bool = False) -> None:
+        """Move to the rest pose, then torque off; with ``quit`` the loop ends after it."""
+        self._want_rest, self._quit = True, self._quit or quit
+
+    def stop(self) -> None:
+        """Ctrl+C: to rest, then torque off, and the loop ends. A second one ends it at once."""
+        if self._quit:
+            self.running = False
+        else:
+            self.request_rest(quit=True)
+
+    def _start_rest(self, t: float, state) -> None:
+        """Begin the move to rest, or switch torque off where the arm is (see REST_SPEED)."""
+        # Torque off: the arm is limp already, and this never switches torque on. (Ctrl+C can
+        # arrive in the middle of a tick, after the tick's own check of that.)
+        if self.mode == REST or not self.chain.torque_enabled:
+            return
+        if self.mode != GRAVITY:
+            self._to_gravity(f"{self.mode.capitalize()} stopped: going to rest.")
+            if not self.chain.torque_enabled:
+                return
+        if self.rest_q is None:
+            self._off("torque off where it is (no rest pose)")
+            return
+        # each joint to the rest angle within half a turn of where it reads
+        goal = self.rest_q + 2.0 * np.pi * np.round((state.q - self.rest_q) / (2.0 * np.pi))
+        off = np.abs(state.q - goal)
+        if (off > REST_GATE).any():
+            far = ", ".join(f"J{j + 1} {np.degrees(off[j]):.0f}°" for j in np.flatnonzero(off > REST_GATE))
+            self._off(f"torque off where it is ({far} from rest, more than {np.degrees(REST_GATE):.0f}°)")
+            return
+        try:
+            self._rest_from = self.chain.position_on(self.rest_cap(), self.position_p, self.position_d,
+                                                     self.position_i)
+        except Exception as e:
+            self._off(f"torque off: could not switch to position control ({e})")
+            return
+        self._rest_goal, self._rest_t0, self._behind_since = goal, t, None
+        self._rest_s = max(HOME_MIN_S, float(np.abs(goal - self._rest_from).max()) * 1.875 / REST_SPEED)
+        self.mode = REST
+        self.trajectory_message = f"Going to rest ({self._rest_s:.1f} s), then torque off."
+        print(f"[gravity_comp] {self.trajectory_message}"
+              + (" Ctrl+C again: torque off at once." if self._quit else ""), flush=True)
+
+    def request_takeover(self, kind: str) -> None:
+        """From the page: FULL or COMPLIANT, or "" to hand back. Follow spring playback only."""
+        self._want_takeover = kind
+
+    def _start_follower(self) -> None:
+        self.follower.start()
+        self._spring_cmd, self._service_ticks = (None, 0.0), 0
+
     def _to_gravity(self, why: str = "") -> None:
         """End a recording or a playback; gravity compensation takes over if torque is on."""
         if self.mode == RECORD:
@@ -194,25 +327,40 @@ class GravityComp:
             if how == SPRINGS:
                 how += (f", stiffness {self.tracking.stiffness:.2f}, "
                         + ("with" if self.replay_gravity else "no") + " gravity compensation")
+            if self.tracking.waypoint_hz:
+                how += f", {self.tracking.waypoint_hz:g} Hz waypoints"
             report = self.player.report(how)
             if report:
                 self.replay_reports[self._playing_with] = report
                 typical, largest = self.player.errors()
-                servo = self._playing_with == SERVO
+                f, fs = self.follow, self.follower.settings
+                settings = {
+                    SERVO: {"p": self.position_p.tolist(), "d": self.position_d.tolist(),
+                            "i": self.position_i.tolist(), "lookahead_ms": self.lookahead_ms},
+                    SPRINGS: {"stiffness": self.tracking.stiffness, "gravity": self.replay_gravity,
+                              "kp": self.tracking.kp.round(3).tolist(), "kd": self.tracking.kd.round(4).tolist()},
+                    FOLLOW: {"kp": f.kp.tolist(), "kd": f.kd.tolist(), "max_torque": f.max_torque.tolist(),
+                             "max_speed": f.max_speed, "fade_s": f.fade_s, "takeovers": self.takeovers,
+                             "clutch_gain_scale": fs.clutch_gain_scale, "clutch_ramp_s": fs.clutch_ramp_s,
+                             "computed_damping": f.damp_computed_speed,
+                             "damp_to_setpoint": f.damp_against_setpoint,
+                             "speed_cutoff_hz": f.damp_cutoff_hz, "service_hz": fs.service_hz},
+                }[self._playing_with]
                 self.playbacks.append({
                     "time": time.strftime("%H:%M:%S"), "controller": self._playing_with,
                     "seconds": round(self.player.time, 2), "ended": why or "finished",
                     "typical_deg": typical.round(2).tolist(), "largest_deg": largest.round(2).tolist(),
-                    "cap_mA": self.limit_mA.tolist(),
-                    **({"p": self.position_p.tolist(), "d": self.position_d.tolist(),
-                        "i": self.position_i.tolist(), "lookahead_ms": self.lookahead_ms} if servo else
-                       {"stiffness": self.tracking.stiffness, "gravity": self.replay_gravity,
-                        "kp": self.tracking.kp.round(3).tolist(), "kd": self.tracking.kd.round(4).tolist()}),
+                    "cap_mA": (self.servo_cap() if self._playing_with == SERVO else self.limit_mA).tolist(),
+                    "waypoint_hz": self.tracking.waypoint_hz, **settings,
+                    "rows": [self._replay_row0, len(self.log)],
                 })
+            self._start_follower()
         elif self.mode == HOLD:
             why = why or "Hold ended."
         elif self.mode == HOME:
             why = why or "Going to the start pose stopped."
+        elif self.mode == REST:
+            why = why or "Going to rest stopped."
         self.mode = GRAVITY
         if why:
             self.trajectory_message = why
@@ -246,6 +394,7 @@ class GravityComp:
                     self._off(f"torque off: could not switch to position control ({e})")
                     return
                 self._home_t0, self._home_s = t, max(HOME_MIN_S, float(off.max()) / HOME_SPEED)
+                self._home_push = np.zeros(self.law.n)
                 self.mode, self.trajectory_message = HOME, "Going to the start pose."
         elif want == RECORD:
             self.recorder = Recorder()
@@ -265,9 +414,12 @@ class GravityComp:
                 self.trajectory_message = f"Not playing back: {refused}."
             else:
                 self._playing_with = self.replay_controller
+                self._start_follower()
+                self.takeovers = 0
+                self._replay_row0 = len(self.log)
                 if self._playing_with == SERVO:
                     try:
-                        self.chain.position_on(self.limit_mA, self.position_p, self.position_d,
+                        self.chain.position_on(self.servo_cap(), self.position_p, self.position_d,
                                                self.position_i)
                     except Exception as e:
                         self._off(f"torque off: could not switch to position control ({e})")
@@ -308,6 +460,8 @@ class GravityComp:
         self.tau_cmd = np.zeros(self.law.n)
         self.message = why
         print(f"[gravity_comp] {why}")
+        if self.mode == REST:  # the move to rest ended, however: `why` says how
+            self.mode, self.trajectory_message = GRAVITY, why
         if self.mode != GRAVITY:
             self._to_gravity("Playback stopped: torque went off." if self.mode == REPLAY else "")
 
@@ -315,6 +469,8 @@ class GravityComp:
         want, self._want = self._want, None
         if want is False:
             self._off("gravity compensation off")
+        if self._want_rest and not self.chain.torque_enabled:
+            self._want_rest = False  # the arm is limp already: nothing to bring to rest
         if self._want_temperatures:
             self._want_temperatures = False
             if self.chain.torque_enabled:  # the controller is running: do not load the bus
@@ -348,9 +504,23 @@ class GravityComp:
             except Exception as e:
                 self._off(f"torque off: could not switch it on ({e})")
         t = state.t - self._t0
+        step_s, self._t_last = (self.dt if self._t_last is None else t - self._t_last), t
+        sprung = False
         want_mode, self._want_mode = self._want_mode, None
-        if want_mode is not None:
+        if self._want_rest:
+            self._want_rest = False
+            self._start_rest(t, state)
+        elif want_mode is not None:
             self._change_mode(want_mode, t, state)
+        take, self._want_takeover = self._want_takeover, None
+        if take is not None:
+            if self.mode != REPLAY or self._playing_with != FOLLOW:
+                self.trajectory_message = "Take over and hand back work while the follow spring plays back."
+            elif take != self.follower.takeover:
+                self.takeovers += bool(take)
+                self.follower.takeover = take
+                self.trajectory_message = (f"Taken over ({take})." if take else "Handed back.")
+                print(f"[gravity_comp] {self.trajectory_message}")
         tau = tau_cmd = np.zeros(self.law.n)
         q_ref = np.full(self.law.n, np.nan)
         if self.chain.torque_enabled:
@@ -372,6 +542,26 @@ class GravityComp:
                         self.started = True
                         print("[gravity_comp] start check passed: the arm is at the start pose")
                         self._to_gravity("At the start pose: gravity compensation is back on.")
+                    elif x >= 1.0:  # short of it: push on (see HOME_PUSH)
+                        self._home_push = np.clip(self._home_push + HOME_PUSH * (START_Q - state.q) * step_s,
+                                                  -HOME_PUSH_MAX, HOME_PUSH_MAX)
+                        q_ref = START_Q + self._home_push
+                if self.mode == REST:  # a smooth move (minimum jerk) to rest, then torque off
+                    x = min(1.0, (t - self._rest_t0) / self._rest_s)
+                    q_ref = self._rest_from + (self._rest_goal - self._rest_from) * x ** 3 * (10.0 - 15.0 * x + 6.0 * x ** 2)
+                    lag, left = np.abs(state.q - q_ref), np.abs(state.q - self._rest_goal)
+                    j, k = int(np.argmax(lag)), int(np.argmax(left))
+                    if lag[j] <= STALL:
+                        self._behind_since = None
+                    elif self._behind_since is None:
+                        self._behind_since = t
+                    if x >= 1.0 and left[k] < HOME_DONE:
+                        self._off("at rest: torque off")
+                    elif self._behind_since is not None and t - self._behind_since >= STALL_S:
+                        self._off(f"move to rest stopped (J{j + 1} blocked, {np.degrees(lag[j]):.0f}° "
+                                  "behind the move): torque off")
+                    elif t - self._rest_t0 > self._rest_s + HOME_GRACE_S:
+                        self._off(f"short of rest (J{k + 1} {np.degrees(left[k]):.1f}° off): torque off")
                 if self.mode == HOLD:  # the servos hold the pose; watch how far it is pushed
                     q_ref, off = self.hold_q, state.q - self.hold_q
                     self._hold_n += 1
@@ -389,7 +579,25 @@ class GravityComp:
                     if abs(off[j]) > HOLD_RELEASE:
                         self._to_gravity(f"Hold released: J{j + 1} was pushed "
                                          f"{np.degrees(abs(off[j])):.0f}° off the pose.")
-                if self.mode == REPLAY:  # the springs alone: no gravity compensation
+                if self.mode == REPLAY and self._playing_with == FOLLOW:
+                    # Gravity compensation and the rest of the torque law as ever, plus the
+                    # capped spring: the servos never leave current control.
+                    f = self.follower
+                    self.player.paused = f.takeover == FULL
+                    _, target = self.player.step(t, state, measure=f.tracking, guard=False)
+                    # As mme: its GELLO service gives the spring a new setpoint and level at
+                    # its own rate, and the loop pulls towards the last ones in between.
+                    hz = f.settings.service_hz
+                    every = max(1, round(1.0 / (self.dt * hz))) if hz > 0 else 1
+                    if self._service_ticks % every == 0:
+                        self._spring_cmd = f.step(every * self.dt, target, state.q)
+                    self._service_ticks += 1
+                    q_ref = state.q if f.setpoint is None else f.setpoint
+                    pull, sprung = self.spring.step(t, state.q, state.qd, *self._spring_cmd), True
+                    tau = self.law.step(state.q, state.qd)[0] + pull
+                    if self.player.done:
+                        self._to_gravity("Playback finished.")
+                elif self.mode == REPLAY:  # the springs alone: no gravity compensation
                     tau, q_ref = self.player.step(t, state)
                     if self.chain.position_mode:  # the servos do the tracking: no torques from here
                         tau = np.zeros(self.law.n)
@@ -403,7 +611,7 @@ class GravityComp:
                         self._to_gravity(f"Playback stopped: {self.player.fault}.")
                     elif self.player.done:
                         self._to_gravity("Playback finished.")
-                if self.mode not in (REPLAY, HOLD, HOME):
+                if self.chain.torque_enabled and self.mode not in (REPLAY, HOLD, HOME, REST):
                     tau, _ = self.law.step(state.q, state.qd)
                     if self.mode == RECORD and not self.recorder.add(t, state):
                         self._to_gravity(f"Recording stopped at its {Recorder.MAX_S:.0f} s limit.")
@@ -418,6 +626,8 @@ class GravityComp:
                 except Exception as e:
                     self._off(f"torque off: writing to the servos failed ({e})")
                     tau = tau_cmd = np.zeros(self.law.n)
+        if not sprung:  # nothing pulls, and the spring's speeds stay current
+            self.spring.step(t, state.q, state.qd)
         self.sag.update(t, state, tau, tau_cmd, self.chain.torque_enabled, self.context())
         self._ticks += 1
         if self._ticks % self._log_every == 0:
@@ -431,13 +641,16 @@ class GravityComp:
             [t, float(self.chain.torque_enabled), g.gravity_gain, self.mass_g, self.mass_mm,
              float(self.sag.phase == "measure"), float(MODES.index(self.mode)), self.tracking.stiffness,
              float(self.chain.position_mode), float(self.replay_gravity),
-             float(self.failed_reads), float(self.chain.read_retries)],
+             float(self.failed_reads), float(self.chain.read_retries),
+             self.follower.strength, float(TAKEOVERS.index(self.follower.takeover)),
+             self.player.time if self.mode == REPLAY and not self.player.approaching else np.nan],
             state.q, state.qd, tau, tau_cmd, state.current_mA, g.gravity_joint_gain, q_ref,
             gello_from_raw(state.q),
         ]))
 
-    def save_log(self, path) -> None:
-        rows = np.array(list(self.log))
+    def save_log(self, path, rows: tuple[int, int] | None = None) -> None:
+        """The whole log, or the rows from ``rows[0]`` up to ``rows[1]`` (one playback's)."""
+        rows = np.array(self.log[slice(*rows)] if rows else list(self.log))
         if not len(rows):
             return
         n = self.law.n
@@ -445,12 +658,15 @@ class GravityComp:
                   "mass_g": rows[:, 3], "mass_mm": rows[:, 4], "sag_measuring": rows[:, 5],
                   "mode": rows[:, 6], "stiffness": rows[:, 7], "position_mode": rows[:, 8],
                   "replay_gravity": rows[:, 9], "failed_reads": rows[:, 10], "read_retries": rows[:, 11],
+                  "follow_level": rows[:, 12], "takeover": rows[:, 13], "replay_time": rows[:, 14],
+                  "follow_kp": self.follow.kp, "follow_kd": self.follow.kd,
+                  "follow_max_torque": self.follow.max_torque,
                   "limit_mA": self.limit_mA, "position_p": self.position_p,
                   "position_d": self.position_d, "position_i": self.position_i,
                   "tracking_kp": self.tracking.kp, "tracking_kd": self.tracking.kd,
                   "shoulder_flip": SHOULDER_FLIP}
         for k, name in enumerate(LOG_COLUMNS):
-            arrays[name] = rows[:, 12 + k * n: 12 + (k + 1) * n]
+            arrays[name] = rows[:, 15 + k * n: 15 + (k + 1) * n]
         np.savez_compressed(path, **arrays)
 
     def run(self) -> None:
@@ -460,6 +676,8 @@ class GravityComp:
             while self.running:
                 t0 = time.perf_counter()
                 self._tick()
+                if self._quit and not self._want_rest and self.mode != REST:
+                    break  # Ctrl+C, and the arm is at rest (or torque went off some other way)
                 now = time.perf_counter()
                 worst = max(worst, now - t0)
                 count += 1
@@ -504,6 +722,7 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
         steps_md = gui.add_markdown("")
         on_btn = gui.add_button("Gravity compensation ON")
         off_btn = gui.add_button("Gravity compensation OFF (arm goes limp)")
+        rest_btn = gui.add_button("Rest, then torque off", visible=loop.rest_q is not None)
         gain = gui.add_slider("gravity gain", min=0.0, max=1.2, step=0.01,
                               initial_value=float(gains.gravity_gain))
         held = gui.add_checkbox("a hand holds the simulated arm", True) if isinstance(chain, SimChain) else None
@@ -526,8 +745,17 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
             rec_btn = gui.add_button("Record")
             play_btn = gui.add_button("Play back")
             stop_btn = gui.add_button("Stop")
-            controller = gui.add_dropdown("play back with", options=[SPRINGS, SERVO],
+            # Where the recording or the playback is: red while recording, yellow on the way
+            # to the recording's start, green while playing, orange while it waits (taken
+            # over), teal while compliant, grey when nothing runs.
+            progress_md = gui.add_markdown("")
+            progress = gui.add_progress_bar(0.0, color="gray")
+            controller = gui.add_dropdown("play back with", options=[SPRINGS, FOLLOW, SERVO],
                                           initial_value=loop.replay_controller)
+            waypoints = gui.add_checkbox(f"{POLICY_HZ:g} Hz waypoints", bool(loop.tracking.waypoint_hz))
+            take_full = gui.add_button("Take over: full")
+            take_soft = gui.add_button("Take over: compliant")
+            hand_back = gui.add_button("Hand back")
             stiffness = gui.add_slider("spring stiffness", min=0.1, max=2.0, step=0.05,
                                        initial_value=float(loop.tracking.stiffness))
             replay_gravity = gui.add_checkbox("gravity compensation during playback", loop.replay_gravity)
@@ -538,6 +766,25 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
                        for j in range(loop.law.n)]
                 kds = [gui.add_number(f"J{j + 1} kd", float(loop.tracking.kd[j]), min=0.0, max=1.0, step=0.005)
                        for j in range(loop.law.n)]
+                gui.add_markdown("Follow spring: kp N m/rad, kd N m s/rad, the most it pulls N m.")
+                f_kps = [gui.add_number(f"J{j + 1} follow kp", float(loop.follow.kp[j]), min=0.0, max=20.0, step=0.1)
+                         for j in range(loop.law.n)]
+                f_kds = [gui.add_number(f"J{j + 1} follow kd", float(loop.follow.kd[j]), min=0.0, max=0.2, step=0.005)
+                         for j in range(loop.law.n)]
+                f_caps = [gui.add_number(f"J{j + 1} follow max", float(loop.follow.max_torque[j]), min=0.0, max=1.0, step=0.05)
+                          for j in range(loop.law.n)]
+                f_speed = gui.add_number("no pull above (rad/s)", loop.follow.max_speed, min=0.1, max=6.0, step=0.1)
+                f_fade = gui.add_number("fade (s)", loop.follow.fade_s, min=0.05, max=3.0, step=0.05)
+                clutch = gui.add_number("compliant: spring scale", loop.follower.settings.clutch_gain_scale,
+                                        min=0.0, max=1.0, step=0.05)
+                clutch_ramp = gui.add_number("compliant: ramp (s)", loop.follower.settings.clutch_ramp_s,
+                                             min=0.05, max=3.0, step=0.05)
+                f_computed = gui.add_checkbox("damping on computed speed", loop.follow.damp_computed_speed)
+                f_relative = gui.add_checkbox("damping against the setpoint's speed",
+                                              loop.follow.damp_against_setpoint)
+                f_cutoff = gui.add_number("computed speed cutoff (Hz)", loop.follow.damp_cutoff_hz,
+                                          min=5.0, max=100.0, step=5.0)
+                follow_md = gui.add_markdown("")
                 gui.add_markdown("Servo position control: the servos' gains, register units.")
                 p_gains = {name: gui.add_number(f"P, {name}", float(loop.position_p[js[0]]), min=0.0, max=16000.0, step=50.0)
                            for name, js in families.items()}
@@ -586,6 +833,17 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
         loop.tracking.kd = np.array([float(x.value) for x in kds])
         loop.tracking.stiffness = float(stiffness.value)
 
+    def set_follow(_=None) -> None:
+        f, fs = loop.follow, loop.follower.settings
+        f.kp = np.array([float(x.value) for x in f_kps])
+        f.kd = np.array([float(x.value) for x in f_kds])
+        f.max_torque = np.array([float(x.value) for x in f_caps])
+        f.max_speed, f.fade_s = float(f_speed.value), float(f_fade.value)
+        fs.clutch_gain_scale, fs.clutch_ramp_s = float(clutch.value), float(clutch_ramp.value)
+        f.damp_computed_speed, f.damp_against_setpoint = bool(f_computed.value), bool(f_relative.value)
+        f.damp_cutoff_hz = float(f_cutoff.value)
+        follow_md.content = f"```yaml\n{f.yaml()}\n```"
+
     def set_position_gains(_=None) -> None:
         for name, js in families.items():
             loop.position_p[js] = float(p_gains[name].value)
@@ -611,8 +869,16 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
     replay_gravity.on_update(lambda _: setattr(loop, "replay_gravity", bool(replay_gravity.value)))
     for x in (stiffness, *kps, *kds):
         x.on_update(set_tracking)
+    for x in (*f_kps, *f_kds, *f_caps, f_speed, f_fade, clutch, clutch_ramp, f_computed, f_relative, f_cutoff):
+        x.on_update(set_follow)
+    set_follow()
+    waypoints.on_update(lambda _: setattr(loop.tracking, "waypoint_hz", POLICY_HZ if waypoints.value else 0.0))
+    take_full.on_click(lambda _: loop.request_takeover(FULL))
+    take_soft.on_click(lambda _: loop.request_takeover(COMPLIANT))
+    hand_back.on_click(lambda _: loop.request_takeover(""))
 
     on_btn.on_click(lambda _: loop.request(True))
+    rest_btn.on_click(lambda _: loop.request_rest())
     off_btn.on_click(lambda _: loop.request(False))
     gain.on_update(lambda _: setattr(gains, "gravity_gain", float(gain.value)))
     mass_g.on_update(lambda _: loop.set_mass(np.clip(mass_g.value, 0.0, MAX_MASS_G), mass_mm.value))
@@ -631,6 +897,7 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
 
     def refresh() -> None:
         next_text, written, spoken, saved, played, shown = 0.0, 0, "", 0, 0, False
+        bar_was, last_play = None, 0.0  # what the progress bar shows; the last playback's recording, s
         mA_to_Nm = 1.0 / (chain._mA_per_unit * chain._units_per_Nm)
         full_turn = chain.upper - chain.lower > 2.0 * np.pi
         while loop.running:
@@ -660,6 +927,7 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
                 with open(f"{stem}_playbacks.jsonl", "a") as f:
                     f.write(json.dumps(loop.playbacks[played]) + "\n")
                 played += 1
+                loop.save_log(f"{stem}_playback_{played}.npz", loop.playbacks[played - 1]["rows"])
             if loop.temperatures and loop.temperatures != temp_md.content:
                 temp_md.content = loop.temperatures
             if held is not None and held.value != chain.held:
@@ -678,6 +946,35 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
             if now < next_text:
                 continue
             next_text = now + 1.0 / TEXT_HZ
+            # The progress bar and its line, at the text's rate: a page that redraws text
+            # faster than that falls behind.
+            p, rec_s = loop.player, loop.recorder.seconds
+            if loop.mode == RECORD:
+                bar = (f"● **Recording** {rec_s:.1f} s", 100.0, "red", True)  # no end to fill towards
+            elif loop.mode == REPLAY and p.approaching:
+                bar = ("▶ **Moving to the start** of the recording", 0.0, "yellow", True)
+            elif loop.mode == REPLAY:
+                at, take = f"{p.time:.1f} / {p.trajectory.duration:.1f} s", loop.follower.takeover
+                waits = loop._playing_with == FOLLOW and take == FULL
+                bar = ((f"⏸ **Taken over (full)**: the recording waits at {at}" if waits else
+                        f"▶ **Playing, compliant** {at}" if take else f"▶ **Playing** {at}"),
+                       100.0 * p.time / p.trajectory.duration,
+                       "orange" if waits else "teal" if take else "green", not waits)
+                last_play = p.trajectory.duration
+            elif last_play and loop.playbacks:  # where the last playback ended, from its record
+                at = min(loop.playbacks[-1]["seconds"], last_play)
+                bar = (f"■ Last playback ended at {at:.1f} / {last_play:.1f} s", 100.0 * at / last_play, "gray", False)
+            else:
+                bar = ("■ Ready to play" if loop.trajectory is not None else "■ Nothing recorded yet", 0.0, "gray", False)
+            if bar != bar_was:
+                if bar_was is None or bar[0] != bar_was[0]:
+                    progress_md.content = bar[0]
+                progress.value, progress.color, progress.animated = bar[1], bar[2], bar[3]
+                bar_was = bar
+            for btn, lit in ((rec_btn, "red" if loop.mode == RECORD else None),
+                             (play_btn, "green" if loop.mode == REPLAY else None)):
+                if btn.color != lit:
+                    btn.color = lit
             viewer.show_on_sliders(state.q)
             off, tol = np.abs(state.q - START_Q), loop.start_tol
             close = bool((off <= tol).all())
@@ -702,6 +999,8 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
                                np.where(off > tol, 0.5 + 0.5 * (off - tol) / np.radians(OFF_RED_DEG), 0.0))
             if loop.mode == HOME:
                 steps = "**Going to the start pose.**"
+            elif loop.mode == REST:
+                steps = f"**{loop.trajectory_message}**"
             elif loop.started:
                 steps = ""
             elif not chain.torque_enabled:
@@ -732,6 +1031,10 @@ def panel(viewer: Viewer, loop: GravityComp, stem: str) -> None:
                 text += ("  \nMoving to the start of the recording." if p.approaching else
                          f"  \n{p.time:.1f} s of {p.trajectory.duration:.1f} s.")
                 text += f" Furthest off: J{worst + 1}, {np.degrees(abs(p.error[worst])):.1f}°."
+                if loop._playing_with == FOLLOW:
+                    f = loop.follower
+                    text += (f"  \nSpring at {100 * f.level * f.stiffness:.0f} %"
+                             + (f", taken over ({f.takeover})." if f.takeover else "."))
             elif loop.trajectory is not None:
                 text += f"  \nReady to play: {loop.trajectory.duration:.1f} s."
             for report in loop.replay_reports.values():  # the last playback with each controller
@@ -783,28 +1086,52 @@ def main() -> None:
                     help="show the DITTO hands: the leader on the gello, the follower on the xArm7")
     ap.add_argument("--hand-u2d2", metavar="PORT", default="/dev/ttyUSB1",
                     help="with --hands: the DITTO leader hand's U2D2, read only (default /dev/ttyUSB1)")
-    ap.add_argument("--gravity-gain", type=float, default=0.5,
-                    help="share of the model's gravity torque applied when torque comes on")
+    ap.add_argument("--config", metavar="FILE", default=str(settings_file.DEFAULT),
+                    help="the settings file: what the flags marked (settings) default to, the follow "
+                         "spring's gains and what the page starts with (default: gravity_comp.yaml "
+                         "beside this program)")
+    ap.add_argument("--gravity-gain", type=float, default=None,
+                    help="share of the model's gravity torque applied when torque comes on (settings)")
     ap.add_argument("--joint-gain", type=float, nargs=7, default=None, metavar="F",
-                    help="factor on the gravity gain per joint, J1 to J7 (default: 1 1 1 1 1.25 1.5 1)")
+                    help="factor on the gravity gain per joint, J1 to J7 (settings)")
     ap.add_argument("--trajectory", metavar="FILE", help="a saved recording to have ready for playback")
     # The flange carries only the hand mount's latch base (ditto_j7_adapter: 4.2 cm3 of PLA,
     # 5.2 g solid, plus four M2 screws), its centre 8 mm out along J7. The DITTO hand that clips
     # onto it is held by the user, not compensated.
-    ap.add_argument("--mass-g", type=float, default=6.0, help="mass fixed to the flange, g")
-    ap.add_argument("--mass-mm", type=float, default=8.0,
-                    help="its centre's distance beyond the flange, along joint 7's axis, mm")
-    ap.add_argument("--limit-xm-mA", type=float, default=1000.0, help="current cap of the XM430 servos")
-    ap.add_argument("--limit-xc-mA", type=float, default=500.0, help="current cap of the XC330 servos")
-    ap.add_argument("--max-speed", type=float, default=6.0,
-                    help="a joint faster than this (rad/s) switches torque off")
+    ap.add_argument("--mass-g", type=float, default=None, help="mass fixed to the flange, g (settings)")
+    ap.add_argument("--mass-mm", type=float, default=None,
+                    help="its centre's distance beyond the flange, along joint 7's axis, mm (settings)")
+    ap.add_argument("--limit-xm-mA", type=float, default=None, help="current cap of the XM430 servos (settings)")
+    ap.add_argument("--limit-xc-mA", type=float, default=None, help="current cap of the XC330 servos (settings)")
+    ap.add_argument("--servo-cap-mA", type=float, nargs=7, default=None, metavar="MA",
+                    help="current caps of servo position playback and of the move to rest, J1 to J7 "
+                         "(settings: follow_current_mA)")
+    ap.add_argument("--rest-pose-deg", type=float, nargs=7, default=None, metavar="DEG",
+                    help="where Ctrl+C takes the arm before torque goes off, raw_gello J1 to J7 (settings)")
+    ap.add_argument("--no-rest", action="store_true", help="Ctrl+C switches torque off where the arm is")
+    ap.add_argument("--max-speed", type=float, default=None,
+                    help="a joint faster than this (rad/s) switches torque off (settings)")
     ap.add_argument("--base-rpy", type=float, nargs=3, default=(0.0, 0.0, 0.0), metavar=("R", "P", "Y"),
                     help="how the base is turned from upright, degrees")
     ap.add_argument("--sim-mass-scale", type=float, default=1.0,
                     help="with --sim: the simulated arm's mass over the model's")
     args = ap.parse_args()
-    if not 0.0 <= args.mass_g <= MAX_MASS_G:
-        ap.error(f"--mass-g must be between 0 and {MAX_MASS_G:.0f}")
+    try:
+        cfg = settings_file.load(args.config)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        ap.error(f"--config: {e}")
+    # a flag given on the command line replaces the file's value
+    for flag, name in (("gravity_gain", "gravity_gain"), ("mass_g", "mass_g"), ("mass_mm", "mass_mm"),
+                       ("limit_xm_mA", "limit_xm_mA"), ("limit_xc_mA", "limit_xc_mA"), ("max_speed", "max_speed")):
+        if getattr(args, flag) is not None:
+            setattr(cfg, name, getattr(args, flag))
+    for flag, name in (("joint_gain", "joint_gain"), ("servo_cap_mA", "servo_cap_mA"), ("rest_pose_deg", "rest_pose_deg")):
+        if getattr(args, flag) is not None:
+            setattr(cfg, name, np.array(getattr(args, flag), dtype=float))
+    if args.no_rest:
+        cfg.rest_pose_deg = None
+    if not 0.0 <= cfg.mass_g <= MAX_MASS_G:
+        ap.error(f"the mass on the flange must be between 0 and {MAX_MASS_G:.0f} g")
 
     base_rpy = np.radians(args.base_rpy)
     if args.sim:
@@ -839,13 +1166,12 @@ def main() -> None:
     a, b = raw_from_gello(model.lower), raw_from_gello(model.upper)
     model.lower = np.where(full_turn, START_Q - np.pi, np.minimum(a, b))
     model.upper = np.where(full_turn, START_Q + np.pi, np.maximum(a, b))
-    gains = Gains(gravity_gain=args.gravity_gain)
-    if args.joint_gain is not None:
-        gains.gravity_joint_gain = np.array(args.joint_gain)
+    gains = Gains(gravity_gain=cfg.gravity_gain)
+    gains.gravity_joint_gain = np.array(cfg.joint_gain)
     law = TorqueLaw(model, gains)
-    limit_mA = [args.limit_xm_mA if s.name.startswith("XM") else args.limit_xc_mA for s in chain.servos]
-    loop = GravityComp(chain, law, args.rate, limit_mA, args.max_speed)
-    loop.set_mass(args.mass_g, args.mass_mm)
+    limit_mA = [cfg.limit_xm_mA if s.name.startswith("XM") else cfg.limit_xc_mA for s in chain.servos]
+    loop = GravityComp(chain, law, args.rate, limit_mA, cfg.max_speed, cfg)
+    loop.set_mass(cfg.mass_g, cfg.mass_mm)
     if args.trajectory:
         loop.trajectory = Trajectory.load(args.trajectory)
         loop.trajectory_message = f"Loaded {args.trajectory}."
@@ -858,11 +1184,12 @@ def main() -> None:
     if args.hands:
         show_live(viewer, args.hand_u2d2)
     panel(viewer, loop, stem)
-    print(f"Viewer running at http://localhost:{args.port}  (Ctrl+C to stop; torque is off until "
-          f"you press Gravity compensation ON in the page)\nLogging to {log_path}", flush=True)
+    print(f"Viewer running at http://localhost:{args.port}  (Ctrl+C to stop: the arm goes to rest, "
+          "then torque off; again for torque off at once. Torque is off until you press Gravity "
+          f"compensation ON in the page)\nLogging to {log_path}", flush=True)
 
     def stop(*_):
-        loop.running = False
+        loop.stop()
 
     # Python hands the interpreter from thread to thread every 5 ms by default, and a servo
     # read asks for it back many times, so each redraw of the page (30 a second) can hold a

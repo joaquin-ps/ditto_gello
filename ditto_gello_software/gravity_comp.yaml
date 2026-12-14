@@ -1,0 +1,75 @@
+# What `python -m ditto_gello_software.gravity_comp` starts with on the first arm. Command line
+# flags override the values that have one; the page's fields change the rest while it runs.
+# `--config FILE` reads another file with these keys (all of them: a missing or unknown key is
+# an error).
+#
+# Seven values are J1 to J7, in raw_gello joints. Where mini_manipulation_env's gello service
+# has the same setting (its configs/rig/right_xarm_ditto.yaml), the key has its name there, so
+# the blocks marked "as mme" copy over as they are.
+
+gravity:
+  gain: 0.85                                  # share of the model's gravity torque (--gravity-gain)
+  joint_gain: [1, 0.9, 1, 1, 1.25, 1.5, 1]    # factor on it per joint (--joint-gain)
+  mass_g: 6.0                                 # on the flange: the hand mount's latch base (--mass-g)
+  mass_mm: 8.0                                # its centre beyond the flange, along J7 (--mass-mm)
+
+limits:
+  xm_mA: 1000        # current cap of the XM430 servos, J2 and J4 (--limit-xm-mA)
+  xc_mA: 500         # and of the XC330 servos (--limit-xc-mA)
+  max_speed_rad_s: 6.0   # a joint faster than this switches torque off (--max-speed)
+
+playback:
+  controller: follow_spring   # follow_spring, springs or servo: what "play back with" starts on
+  waypoint_hz: 20             # the recording as a 20 Hz policy's targets; 0: the recording itself
+  service_hz: 250             # the follow spring gets a new setpoint and strength this often, as
+                              # from mme's gello service (its rate_hz); 0: every loop tick
+
+# ---- as mme -----------------------------------------------------------------------------------
+# Current caps of servo position playback and of the move to rest (--servo-cap-mA). mme's are
+# 150 300 150 250 80 100 80; at 300 mA J2 stalled 34 deg behind this arm's recording, at 450 it
+# followed it (2026-12-11).
+follow_current_mA: [150, 450, 150, 250, 80, 100, 80]
+
+# The follow spring; mme's rig takes this block as it is once its driver has the damp_ keys.
+# 2026-12-11, typical error over a 26.6 s recording at 20 Hz waypoints: servo position control
+# 0.8 to 1.7 deg (mean 1.29); these gains 0.9 to 1.6 deg (mean 1.15, two playbacks), no
+# shaking. mme's own (kp 1.5, kd 0.01, max_torque 0.25 on every joint, damping on the servos'
+# speed) shook J5 to J7 at 7 Hz and gave 1.7 to 3.4 deg.
+#
+# Known gap, left as it is (2026-12-11): the error is the servos', but the motion is less smooth.
+# Where this spring is softer than the servos' position control (which is P only here, about
+# 9 N m/rad on J2 and J4 and 1.6 on the others) a joint sticks more: it stood still while the
+# recording moved it 9, 8, 16, 6 and 10 % of the time on J2, J4, J5, J6 and J7, against 0, 1, 7,
+# 1 and 2 % under the servos; J1 and J3, as stiff as the servos, stick as they do. Friction
+# measured from these playbacks is 0.026, 0.017, 0.018, 0.051, 0.019, 0.006 and 0.016 N m
+# (J1 to J7), which this spring needs 0.5 to 1.4 deg of error to beat and the servos 0.2 to 0.9.
+# Two remedies, neither tried: add that friction as a torque along the setpoint's motion (it is
+# 3 to 14 % of max_torque_Nm, so a hand hardly feels it), and raise kp on J2, J4 and the wrist
+# towards the servos' (the wrist's was lowered before the damping below existed).
+spring:
+  kp_Nm_per_rad: [1.5, 3.0, 1.5, 3.0, 0.8, 0.6, 0.6]
+  kd_Nm_s_per_rad: [0.01, 0.04, 0.01, 0.04, 0.01, 0.01, 0.01]
+  # The most the spring pulls: what a hand has to beat to push a joint off the recording. 0.25
+  # on J1 and J3 and 0.4 on J2 and J4 were fought too easily (the servos' position control at
+  # mme's caps gives 0.13 N m on J1). With gravity compensation on top these stay under the
+  # current caps above. J7 is twisted with no lever: 0.25 was too strong there, and 0.1 is still
+  # more than following the recording asked of it (0.07). J5 and J6 give way by their low kp
+  # before they reach this.
+  max_torque_Nm: [0.35, 0.5, 0.35, 0.5, 0.25, 0.25, 0.1]
+  max_speed_rad_s: 2.0      # no pull on a joint already moving this fast to the setpoint: it
+                            # bounds how fast a joint comes back when let go
+  fade_s: 0.3               # the spring fades in, and out at a full takeover
+  # The damping: on the joint speed worked out from the angles (the servos' own is 20 ms old),
+  # and against the setpoint's speed, so it does not hold a joint back that follows a moving
+  # setpoint. Both false is the law mme has now (2026-12).
+  damp_computed_speed: true
+  damp_against_setpoint: true
+  damp_cutoff_hz: 30.0      # the low-pass on those speeds
+# A compliant takeover scales the spring (stiffness and most pull) to this, over clutch_ramp_s.
+# 0.5 of a 0.25 N m spring felt far too soft; mme's rig runs 1.0.
+clutch_gain_scale: 0.7
+clutch_ramp_s: 1.0
+# Where Ctrl+C and "Rest, then torque off" take the arm before torque goes off
+# (--rest-pose-deg; null or --no-rest: torque off where it is). mme's pose.
+rest_pose_deg: [-1.91, -120.11, -4.39, -15.38, -4.62, 124.19, -102.02]
+

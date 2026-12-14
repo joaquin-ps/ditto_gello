@@ -11,7 +11,13 @@ python -m ditto_gello_software.gravity_comp --sim                 # a simulated 
 python -m ditto_gello_software.view --u2d2 /dev/ttyUSB0           # read only: watch the arm
 python -m ditto_gello_software.bus_check --u2d2 /dev/ttyUSB0      # read only: servo bus health
 python -m ditto_gello_software.view --u2d2 /dev/ttyUSB0 --hands   # ... with the DITTO hands, see below
+python -m ditto_gello_software.playback_report                    # compare the newest run's playbacks
 ```
+
+`gravity_comp` starts with the settings in `ditto_gello_software/gravity_comp.yaml` (gravity gains,
+current caps, the follow spring, the rest pose); its flags override them and `--config FILE` reads
+another file. The file's `spring` block is the one mini_manipulation_env's rig takes, and
+`follow_spring.py` is the law it runs.
 
 Run them from this folder, one at a time: only one program can use the U2D2.
 
